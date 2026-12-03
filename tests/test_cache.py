@@ -421,3 +421,129 @@ def test_stale_flight_is_reclaimed_by_the_next_waiter(tmp_path):
     assert cache._claim_flight("k", "crashed-process")
     moments[0] += 121
     assert cache.get_or_set("k", lambda: b"fresh", ttl=60) == (b"fresh", False)
+
+
+def test_concurrent_distinct_writes_across_aliased_instances_succeed(tmp_path):
+    db_path = tmp_path / "concurrent.sqlite3"
+    alias_path = tmp_path / "sub" / ".." / "concurrent.sqlite3"
+    first = SQLiteResponseCache(db_path, namespace="github")
+    second = SQLiteResponseCache(alias_path, namespace="github")
+    assert first._write_lock() is second._write_lock()
+
+    workers = 16
+    writes_per_worker = 12
+    barrier = threading.Barrier(workers)
+
+    def run(worker_id: int) -> None:
+        cache = first if worker_id % 2 == 0 else second
+        try:
+            barrier.wait(timeout=5)
+            for step in range(writes_per_worker):
+                key = f"worker-{worker_id}-step-{step}"
+                payload = f"value-{worker_id}-{step}".encode()
+                value, hit = cache.get_or_set(key, lambda p=payload: p, ttl=60)
+                assert value == payload and not hit
+                assert cache.get(key).value == payload
+        finally:
+            cache.close()
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(run, worker_id) for worker_id in range(workers)]
+            for future in futures:
+                future.result(timeout=15)
+    finally:
+        first.close()
+        second.close()
+
+    assert first._writes + second._writes == workers * writes_per_worker
+
+
+def test_transient_locked_errors_are_retried_and_non_lock_errors_fail_fast(tmp_path, monkeypatch):
+    import sqlite3
+
+    cache = SQLiteResponseCache(tmp_path / "retry.sqlite3", namespace="github")
+    monkeypatch.setattr(cache, "MAX_RETRY_INTERVAL", 0.005)
+    original_execute_in_db = cache._execute_in_db
+
+    attempts = 0
+
+    def flaky_execute(action):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return original_execute_in_db(action)
+
+    monkeypatch.setattr(cache, "_execute_in_db", flaky_execute)
+    assert cache._claim_flight("flight-key", "owner-1")
+    assert attempts == 3
+
+    attempts = 0
+    cache.put("stored-key", b"payload", ttl=60)
+    assert attempts == 3
+
+    attempts = 0
+    assert cache.get("stored-key").value == b"payload"
+    assert attempts == 3
+
+    monkeypatch.setattr(cache, "SQLITE_TIMEOUT", 0.02)
+    persistent_attempts = 0
+
+    def always_locked(action):
+        nonlocal persistent_attempts
+        persistent_attempts += 1
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(cache, "_execute_in_db", always_locked)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        cache._claim_flight("blocked-key", "owner-2")
+    assert persistent_attempts >= 2
+
+    storage_attempts = 0
+
+    def storage_failure(action):
+        nonlocal storage_attempts
+        storage_attempts += 1
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(cache, "_execute_in_db", storage_failure)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        cache.put("broken-key", b"value", ttl=60)
+    assert storage_attempts == 1
+    cache.close()
+
+
+def test_write_recovers_after_external_connection_releases_immediate_lock(tmp_path, monkeypatch):
+    import sqlite3
+
+    cache = SQLiteResponseCache(tmp_path / "external-lock.sqlite3", namespace="github")
+    monkeypatch.setattr(cache, "SQLITE_TIMEOUT", 2.0)
+    locked = threading.Event()
+    errors: list[BaseException] = []
+
+    def hold_lock() -> None:
+        external = sqlite3.connect(cache.path, isolation_level=None)
+        try:
+            external.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(0.06)
+            external.execute("COMMIT")
+        except BaseException as exc:
+            errors.append(exc)
+            locked.set()
+        finally:
+            external.close()
+
+    locker = threading.Thread(target=hold_lock)
+    locker.start()
+    try:
+        assert locked.wait(timeout=5)
+        assert cache._claim_flight("shared-key", "owner-a")
+        cache.put("shared-key", b"after-lock", ttl=60)
+        assert cache.get("shared-key").value == b"after-lock"
+    finally:
+        locker.join(timeout=5)
+        cache._release_flight("shared-key", "owner-a")
+        cache.close()
+    assert not errors
