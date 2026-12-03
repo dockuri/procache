@@ -29,3 +29,5 @@ __pycache__/
 *.egg
 build/
 dist/
+.venv/
+.goal_test_report.xml
