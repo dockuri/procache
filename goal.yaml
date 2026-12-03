@@ -1,0 +1,40 @@
+# goal.yaml - Goal configuration file for subactor-procache
+version: '1.0'
+governance:
+  delivery:
+    require_goal_a: true
+    default_mode: pull-request
+    allowed_modes:
+    - publish-only
+    - pull-request
+    remote: origin
+    base_branch: main
+    require_clean_governance: true
+project:
+  name: subactor-procache
+  type:
+  - python
+  description: Content-addressed and AST-aware cache for Subactor/Dockuri workflows
+versioning:
+  strategy: semver
+  files:
+  - VERSION
+  - pyproject.toml:version
+git:
+  tag:
+    enabled: true
+    prefix: v
+    format: '{prefix}{version}'
+publishing:
+  enabled: true
+  registries:
+  - pypi
+strategies:
+  python:
+    test: python -m pytest -q
+    build: python -m build
+    publish: python -m twine upload --skip-existing --non-interactive dist/subactor_procache-{version}* dist/subactor-procache-{version}*
+    publish_enabled: true
+registries:
+  pypi:
+    url: https://pypi.org/simple/
