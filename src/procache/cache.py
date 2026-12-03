@@ -3,16 +3,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import sqlite3
 import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 from weakref import WeakValueDictionary
+
+T = TypeVar("T")
 
 
 @dataclass(frozen=True)
@@ -78,9 +82,18 @@ class SQLiteResponseCache:
     PRUNE_EVERY = 16
     # Longest pause between checks while another process loads the same key.
     MAX_WAIT_INTERVAL = 0.5
+    SQLITE_TIMEOUT = 30.0
+    MAX_RETRY_INTERVAL = 0.05
+    _LOCKED_ERRORS = frozenset({
+        "database is locked",
+        "database table is locked",
+        "database schema is locked",
+    })
 
     _locks: ClassVar[WeakValueDictionary[str, threading.Lock]] = WeakValueDictionary()
     _locks_guard = threading.Lock()
+    _write_locks: ClassVar[WeakValueDictionary[str, threading.Lock]] = WeakValueDictionary()
+    _write_locks_guard = threading.Lock()
 
     def __init__(
         self,
@@ -95,8 +108,15 @@ class SQLiteResponseCache:
         self._writes = 0
         self._local = threading.local()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as db:
-            db.execute("""
+        self._resolved_path = str(self.path.resolve())
+        self._cached_write_lock: threading.Lock | None = None
+        self._write_lock_pid: int | None = None
+        self._run_write(self._ensure_schema)
+
+    @staticmethod
+    def _ensure_schema(db: sqlite3.Connection) -> None:
+        for statement in (
+            """
                 CREATE TABLE IF NOT EXISTS responses (
                     namespace TEXT NOT NULL,
                     cache_key TEXT NOT NULL,
@@ -106,9 +126,9 @@ class SQLiteResponseCache:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (namespace, cache_key)
                 )
-            """)
-            db.execute("CREATE INDEX IF NOT EXISTS responses_expiry ON responses(expires_at)")
-            db.execute("""
+            """,
+            "CREATE INDEX IF NOT EXISTS responses_expiry ON responses(expires_at)",
+            """
                 CREATE TABLE IF NOT EXISTS flights (
                     namespace TEXT NOT NULL,
                     cache_key TEXT NOT NULL,
@@ -116,8 +136,8 @@ class SQLiteResponseCache:
                     expires_at REAL NOT NULL,
                     PRIMARY KEY (namespace, cache_key)
                 )
-            """)
-            db.execute("""
+            """,
+            """
                 CREATE TABLE IF NOT EXISTS cooldowns (
                     namespace TEXT NOT NULL,
                     cooldown_key TEXT NOT NULL,
@@ -125,16 +145,48 @@ class SQLiteResponseCache:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (namespace, cooldown_key)
                 )
-            """)
+            """,
+        ):
+            with closing(db.execute(statement)):
+                pass
+
+    @classmethod
+    def _is_locked_error(cls, error: sqlite3.OperationalError) -> bool:
+        return str(error).strip().lower() in cls._LOCKED_ERRORS
+
+    @classmethod
+    def _retry_locked(
+        cls,
+        operation: Callable[[], T],
+        *,
+        timeout: float | None = None,
+        max_interval: float | None = None,
+    ) -> T:
+        limit = cls.SQLITE_TIMEOUT if timeout is None else timeout
+        cap = cls.MAX_RETRY_INTERVAL if max_interval is None else max_interval
+        deadline = time.monotonic() + limit
+        delay = 0.005
+        while True:
+            try:
+                return operation()
+            except sqlite3.OperationalError as error:
+                remaining = deadline - time.monotonic()
+                if not cls._is_locked_error(error) or remaining <= 0:
+                    raise
+                # Jittered backoff spreads waking callers after WAL or busy-lock contention.
+                step = min(delay, remaining)
+                time.sleep(step * (0.5 + 0.5 * random.random()))
+                delay = min(delay * 1.5, cap)
 
     def _connect(self) -> sqlite3.Connection:
         pid = os.getpid()
         db = getattr(self._local, "connection", None)
         if db is None or getattr(self._local, "pid", None) != pid:
-            db = sqlite3.connect(self.path, timeout=30, isolation_level="IMMEDIATE")
+            timeout = self.SQLITE_TIMEOUT
+            db = sqlite3.connect(self.path, timeout=timeout, isolation_level="IMMEDIATE")
             try:
-                db.execute("PRAGMA busy_timeout=30000")
-                self._enable_wal(db)
+                db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+                self._enable_wal(db, timeout=timeout)
             except BaseException:
                 db.close()
                 raise
@@ -142,20 +194,11 @@ class SQLiteResponseCache:
             self._local.pid = pid
         return db
 
-    @staticmethod
-    def _enable_wal(db: sqlite3.Connection, *, timeout: float = 30.0) -> None:
+    @classmethod
+    def _enable_wal(cls, db: sqlite3.Connection, *, timeout: float | None = None) -> None:
         # Concurrent first open can return SQLITE_BUSY from the mode change
         # without honoring busy_timeout. Keep retries within the same bound.
-        deadline = time.monotonic() + timeout
-        while True:
-            try:
-                db.execute("PRAGMA journal_mode=WAL")
-                return
-            except sqlite3.OperationalError as error:
-                remaining = deadline - time.monotonic()
-                if str(error) not in {"database is locked", "database table is locked"} or remaining <= 0:
-                    raise
-                time.sleep(min(0.01, remaining))
+        cls._retry_locked(lambda: db.execute("PRAGMA journal_mode=WAL"), timeout=timeout)
 
     def close(self) -> None:
         """Close this instance's connection in the current thread only."""
@@ -171,12 +214,78 @@ class SQLiteResponseCache:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.close()
 
+    @staticmethod
+    def _named_lock(
+        pool: WeakValueDictionary[str, threading.Lock],
+        guard: threading.Lock,
+        key: str,
+    ) -> threading.Lock:
+        with guard:
+            return pool.setdefault(key, threading.Lock())
+
     @classmethod
     def _lock_for(cls, key: str) -> threading.Lock:
         # Holders and waiters retain strong references. Completed one-use keys
         # disappear once nobody can still acquire that lock.
-        with cls._locks_guard:
-            return cls._locks.setdefault(key, threading.Lock())
+        return cls._named_lock(cls._locks, cls._locks_guard, key)
+
+    def _write_lock(self) -> threading.Lock:
+        pid = os.getpid()
+        lock = self._cached_write_lock
+        if lock is None or self._write_lock_pid != pid:
+            lock = self._named_lock(
+                self._write_locks,
+                self._write_locks_guard,
+                f"{pid}:{self._resolved_path}",
+            )
+            self._cached_write_lock = lock
+            self._write_lock_pid = pid
+        return lock
+
+    def _execute_in_db(self, action: Callable[[sqlite3.Connection], T]) -> T:
+        with self._connect() as db:
+            return action(db)
+
+    def _run_read(self, action: Callable[[sqlite3.Connection], T]) -> T:
+        return self._retry_locked(
+            lambda: self._execute_in_db(action),
+            timeout=self.SQLITE_TIMEOUT,
+            max_interval=self.MAX_RETRY_INTERVAL,
+        )
+
+    def _run_write(
+        self,
+        action: Callable[[sqlite3.Connection], T],
+        *,
+        on_commit: Callable[[], None] | None = None,
+    ) -> T:
+        with self._write_lock():
+            result = self._retry_locked(
+                lambda: self._execute_in_db(action),
+                timeout=self.SQLITE_TIMEOUT,
+                max_interval=self.MAX_RETRY_INTERVAL,
+            )
+            if on_commit is not None:
+                on_commit()
+            return result
+
+    @staticmethod
+    def _fetchone(
+        db: sqlite3.Connection,
+        sql: str,
+        params: tuple[object, ...],
+    ) -> tuple[object, ...] | None:
+        with closing(db.execute(sql, params)) as cursor:
+            return cursor.fetchone()
+
+    @staticmethod
+    def _execute(
+        db: sqlite3.Connection,
+        sql: str,
+        params: tuple[object, ...],
+    ) -> int:
+        with closing(db.execute(sql, params)) as cursor:
+            return int(cursor.rowcount)
 
     @staticmethod
     def key(*parts: object) -> str:
@@ -185,12 +294,14 @@ class SQLiteResponseCache:
 
     def get(self, key: str, *, now: float | None = None) -> CacheEntry | None:
         moment = self._clock() if now is None else now
-        with self._connect() as db:
-            row = db.execute(
+        row = self._run_read(
+            lambda db: self._fetchone(
+                db,
                 "SELECT cache_key, value, expires_at, etag FROM responses "
                 "WHERE namespace=? AND cache_key=? AND expires_at>?",
                 (self.namespace, key, moment),
-            ).fetchone()
+            )
+        )
         if row is None:
             return None
         return CacheEntry(key=str(row[0]), value=bytes(row[1]), expires_at=float(row[2]), etag=row[3])
@@ -200,8 +311,10 @@ class SQLiteResponseCache:
             raise ValueError("cache TTL must be positive")
         now = self._clock()
         expires_at = now + ttl
-        with self._connect() as db:
-            db.execute(
+
+        def write(db: sqlite3.Connection) -> None:
+            self._execute(
+                db,
                 "INSERT OR REPLACE INTO responses(namespace,cache_key,value,expires_at,etag,updated_at) "
                 "VALUES(?,?,?,?,?,?)",
                 (self.namespace, key, sqlite3.Binary(value), expires_at, etag, now),
@@ -209,13 +322,18 @@ class SQLiteResponseCache:
             # Nothing else removes expired reads, so writes retire a bounded
             # batch inside the transaction they already hold.
             if self._writes % self.PRUNE_EVERY == 0:
-                db.execute(
+                self._execute(
+                    db,
                     "DELETE FROM responses WHERE rowid IN (SELECT rowid FROM responses "
                     "WHERE namespace=? AND expires_at<=? LIMIT ?)",
                     (self.namespace, now, self.PRUNE_BATCH),
                 )
-                db.execute("DELETE FROM flights WHERE namespace=? AND expires_at<=?", (self.namespace, now))
+                self._execute(db, "DELETE FROM flights WHERE namespace=? AND expires_at<=?", (self.namespace, now))
+
+        def advance_writes() -> None:
             self._writes += 1
+
+        self._run_write(write, on_commit=advance_writes)
         return CacheEntry(key=key, value=value, expires_at=expires_at, etag=etag)
 
     def get_or_set(
@@ -271,61 +389,79 @@ class SQLiteResponseCache:
                 self._release_flight(key, owner)
 
     def _flight_active(self, key: str) -> bool:
-        with self._connect() as db:
-            row = db.execute(
+        row = self._run_read(
+            lambda db: self._fetchone(
+                db,
                 "SELECT 1 FROM flights WHERE namespace=? AND cache_key=? AND expires_at>?",
                 (self.namespace, key, self._clock()),
-            ).fetchone()
+            )
+        )
         return row is not None
 
     def _claim_flight(self, key: str, owner: str, *, ttl: float = 120.0) -> bool:
         now = self._clock()
-        with self._connect() as db:
-            db.execute(
+
+        def claim(db: sqlite3.Connection) -> bool:
+            self._execute(
+                db,
                 "DELETE FROM flights WHERE namespace=? AND cache_key=? AND expires_at<=?",
                 (self.namespace, key, now),
             )
-            result = db.execute(
-                "INSERT OR IGNORE INTO flights(namespace,cache_key,owner,expires_at) VALUES(?,?,?,?)",
-                (self.namespace, key, owner, now + ttl),
+            return (
+                self._execute(
+                    db,
+                    "INSERT OR IGNORE INTO flights(namespace,cache_key,owner,expires_at) VALUES(?,?,?,?)",
+                    (self.namespace, key, owner, now + ttl),
+                )
+                == 1
             )
-        return result.rowcount == 1
+
+        return self._run_write(claim)
 
     def _release_flight(self, key: str, owner: str) -> None:
-        with self._connect() as db:
-            db.execute(
+        self._run_write(
+            lambda db: self._execute(
+                db,
                 "DELETE FROM flights WHERE namespace=? AND cache_key=? AND owner=?",
                 (self.namespace, key, owner),
             )
+        )
 
     def cooldown(self, key: str, *, ttl: float) -> float:
         if ttl <= 0:
             raise ValueError("cooldown TTL must be positive")
-        until = self._clock() + ttl
-        with self._connect() as db:
-            db.execute(
+        now = self._clock()
+        until = now + ttl
+        self._run_write(
+            lambda db: self._execute(
+                db,
                 "INSERT OR REPLACE INTO cooldowns(namespace,cooldown_key,until_at,updated_at) "
                 "VALUES(?,?,?,?)",
-                (self.namespace, key, until, self._clock()),
+                (self.namespace, key, until, now),
             )
+        )
         return until
 
     def cooldown_remaining(self, key: str, *, now: float | None = None) -> float:
         moment = self._clock() if now is None else now
-        with self._connect() as db:
-            row = db.execute(
+        row = self._run_read(
+            lambda db: self._fetchone(
+                db,
                 "SELECT until_at FROM cooldowns WHERE namespace=? AND cooldown_key=?",
                 (self.namespace, key),
-            ).fetchone()
+            )
+        )
         if row is None:
             return 0.0
         remaining = float(row[0]) - moment
         if remaining <= 0:
-            with self._connect() as db:
-                db.execute(
-                    "DELETE FROM cooldowns WHERE namespace=? AND cooldown_key=?",
-                    (self.namespace, key),
+            self._run_write(
+                lambda db: self._execute(
+                    db,
+                    "DELETE FROM cooldowns WHERE namespace=? AND cooldown_key=? AND until_at<=?",
+                    (self.namespace, key, moment),
                 )
+            )
             return 0.0
         return remaining
 
@@ -336,19 +472,23 @@ class SQLiteResponseCache:
 
     def prune(self, *, now: float | None = None) -> int:
         moment = self._clock() if now is None else now
-        with self._connect() as db:
-            result = db.execute(
+        return self._run_write(
+            lambda db: self._execute(
+                db,
                 "DELETE FROM responses WHERE namespace=? AND expires_at<=?",
                 (self.namespace, moment),
             )
-        return int(result.rowcount)
+        )
 
     def clear(self) -> None:
         """Drop cached reads and cooldowns for this provider namespace."""
-        with self._connect() as db:
-            db.execute("DELETE FROM responses WHERE namespace=?", (self.namespace,))
-            db.execute("DELETE FROM cooldowns WHERE namespace=?", (self.namespace,))
-            db.execute("DELETE FROM flights WHERE namespace=?", (self.namespace,))
+
+        def drop(db: sqlite3.Connection) -> None:
+            self._execute(db, "DELETE FROM responses WHERE namespace=?", (self.namespace,))
+            self._execute(db, "DELETE FROM cooldowns WHERE namespace=?", (self.namespace,))
+            self._execute(db, "DELETE FROM flights WHERE namespace=?", (self.namespace,))
+
+        self._run_write(drop)
 
 
 ProCache = SQLiteResponseCache
