@@ -415,3 +415,133 @@ def test_cooldown_bounds(tmp_path, monkeypatch, resources, low, high):
     runner, cache, env, _ = _limited(tmp_path, monkeypatch, resources)
     runner.run(['gh', 'pr', 'view', '1', '--repo', 'acme/demo'], env=env)
     assert low <= _graphql_cooldown(cache, env) <= high
+
+
+def test_cross_namespace_quota_propagation_and_reset(tmp_path, monkeypatch):
+    import json
+
+    now = [1000.0]
+    db_path = tmp_path / 'shared.sqlite3'
+    env = {'GH_CONFIG_DIR': str(tmp_path / 'gh'), 'GH_HOST': 'github.com', 'GH_TOKEN': 'test-credential-a'}
+    calls = []
+
+    def execute(args, **kwargs):
+        calls.append(tuple(args))
+        if tuple(args[1:]) == ('api', 'rate_limit'):
+            return subprocess.CompletedProcess(
+                args, 0,
+                json.dumps({'resources': {
+                    'graphql': {'remaining': 0, 'limit': 5000, 'reset': 1500.0},
+                    'core': {'remaining': 4000, 'limit': 5000, 'reset': 1500.0},
+                }}),
+                '',
+            )
+        if now[0] < 1500.0 and args[1] == 'pr':
+            return subprocess.CompletedProcess(args, 1, '', 'GraphQL: API rate limit exceeded')
+        return subprocess.CompletedProcess(args, 0, '{"ok":true}', '')
+
+    monkeypatch.setattr('procache.commands.subprocess.run', execute)
+    coding = CachedReadCommand(SQLiteResponseCache(db_path, namespace='coding-agent', clock=lambda: now[0]))
+    validator = CachedReadCommand(SQLiteResponseCache(db_path, namespace='validator', clock=lambda: now[0]))
+
+    first = coding.run(['gh', 'pr', 'view', '1', '--repo', 'acme/demo'], env=env)
+    assert first.returncode == 1
+
+    # Different namespace on the same SQLite DB is immediately gated without calling gh.
+    calls_before = len(calls)
+    blocked = validator.run(['gh', 'pr', 'view', '2', '--repo', 'acme/demo'], env=env)
+    assert blocked.returncode == 75
+    assert len(calls) == calls_before
+
+    # Core remaining=4000 still allows REST core reads from validator namespace.
+    core_ok = validator.run(['gh', 'api', 'repos/acme/demo'], env=env)
+    assert core_ok.returncode == 0
+    assert core_ok.stdout == '{"ok":true}'
+
+    # Once clock passes reset_at=1500, validator automatically resumes.
+    now[0] = 1500.0
+    resumed = validator.run(['gh', 'pr', 'view', '2', '--repo', 'acme/demo'], env=env)
+    assert resumed.returncode == 0
+    assert resumed.stdout == '{"ok":true}'
+
+
+def test_multi_family_rate_limit_and_cache_hit_during_cooldown(tmp_path, monkeypatch):
+    import json
+
+    now = [2000.0]
+    db_path = tmp_path / 'shared2.sqlite3'
+    env = {'GH_CONFIG_DIR': str(tmp_path / 'gh'), 'GH_HOST': 'github.com', 'GH_TOKEN': 'test-credential-a'}
+    calls = []
+
+    def execute(args, **kwargs):
+        calls.append(tuple(args))
+        if tuple(args[1:]) == ('api', 'rate_limit'):
+            return subprocess.CompletedProcess(
+                args, 0,
+                json.dumps({'resources': {
+                    'graphql': {'remaining': 0, 'limit': 5000, 'reset': 2600.0},
+                    'core': {'remaining': 0, 'limit': 5000, 'reset': 2600.0},
+                }}),
+                '',
+            )
+        if 'pull-cached' in str(args):
+            return subprocess.CompletedProcess(args, 0, '{"cached":1}', '')
+        return subprocess.CompletedProcess(args, 1, '', 'GraphQL: API rate limit exceeded')
+
+    monkeypatch.setattr('procache.commands.subprocess.run', execute)
+    writer = CachedReadCommand(SQLiteResponseCache(db_path, namespace='writer', clock=lambda: now[0]), ttl=300.0)
+    reader = CachedReadCommand(SQLiteResponseCache(db_path, namespace='writer', clock=lambda: now[0]), ttl=300.0)
+    observer = CachedReadCommand(SQLiteResponseCache(db_path, namespace='observer', clock=lambda: now[0]), min_remaining=1500)
+
+    # Warm one cached GraphQL response before exhaustion.
+    warm = writer.run(['gh', 'pr', 'view', '10', '--repo', 'acme/pull-cached'], env=env)
+    assert warm.returncode == 0 and not warm.cache_hit
+
+    # Exhausted probe records both graphql=0 and core=0.
+    fail = writer.run(['gh', 'pr', 'view', '11', '--repo', 'acme/demo'], env=env)
+    assert fail.returncode == 1
+
+    # Fresh cached read is still served from local SQLite during active exhaustion.
+    calls_before = len(calls)
+    hit = reader.run(['gh', 'pr', 'view', '10', '--repo', 'acme/pull-cached'], env=env)
+    assert hit.returncode == 0
+    assert hit.cache_hit is True
+    assert hit.stdout == '{"cached":1}'
+    assert len(calls) == calls_before
+
+    # Core is also gated across namespaces because rate_limit reported core.remaining=0.
+    core_blocked = observer.run(['gh', 'api', 'repos/acme/demo'], env=env)
+    assert core_blocked.returncode == 75
+    assert len(calls) == calls_before
+
+
+def test_min_remaining_reserve_defers_observers_only(tmp_path, monkeypatch):
+    now = [3000.0]
+    db_path = tmp_path / 'reserve.sqlite3'
+    env = {'GH_CONFIG_DIR': str(tmp_path / 'gh'), 'GH_HOST': 'github.com', 'GH_TOKEN': 'test-credential-a'}
+    calls = []
+
+    def execute(args, **kwargs):
+        calls.append(tuple(args))
+        return subprocess.CompletedProcess(args, 0, '{"ok":true}', '')
+
+    monkeypatch.setattr('procache.commands.subprocess.run', execute)
+    observer_cache = SQLiteResponseCache(db_path, namespace='observer', clock=lambda: now[0])
+    delivery_cache = SQLiteResponseCache(db_path, namespace='delivery', clock=lambda: now[0])
+
+    # Derive the hashed credential key identically via CachedReadCommand execution? Record via cache using command's key:
+    from procache.commands import _credential_scope
+    cred = f"github.com:{_credential_scope(env)}"
+    observer_cache.record_quota(cred, 'core', remaining=800, limit_value=5000, reset_at=3600.0)
+
+    observer = CachedReadCommand(observer_cache, min_remaining=1500)
+    delivery = CachedReadCommand(delivery_cache, min_remaining=0)
+
+    obs_res = observer.run(['gh', 'api', 'repos/acme/demo'], env=env)
+    assert obs_res.returncode == 75
+    assert len(calls) == 0
+
+    deliv_res = delivery.run(['gh', 'api', 'repos/acme/demo'], env=env)
+    assert deliv_res.returncode == 0
+    assert deliv_res.stdout == '{"ok":true}'
+    assert len(calls) == 1
