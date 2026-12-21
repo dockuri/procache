@@ -28,9 +28,18 @@ class CachedCommandResult:
 class CachedReadCommand:
     """Run allowlisted read commands through a shared SQLite response cache."""
 
-    def __init__(self, cache: SQLiteResponseCache, *, ttl: float = 15.0) -> None:
+    def __init__(
+        self,
+        cache: SQLiteResponseCache,
+        *,
+        ttl: float = 15.0,
+        min_remaining: int = 0,
+    ) -> None:
+        if isinstance(min_remaining, bool) or not isinstance(min_remaining, int) or min_remaining < 0:
+            raise ValueError("min_remaining must be a non-negative integer")
         self.cache = cache
         self.ttl = ttl
+        self.min_remaining = min_remaining
         self.cooldown_seconds = 60.0
 
     @staticmethod
@@ -73,12 +82,37 @@ class CachedReadCommand:
         explicit = argv[1] != "api" and _explicit_host_repository_read(argv, effective_env, True, True)
         context = "explicit-repository" if explicit else os.getcwd()
         key = self.cache.key("command-v2", argv, "scope", scope, context, identity)
+        cached = self.cache.get(key)
+        if cached is not None:
+            decoded = json.loads(cached.value)
+            return CachedCommandResult(
+                argv,
+                int(decoded["returncode"]),
+                decoded["stdout"],
+                decoded["stderr"],
+                cache_hit=True,
+            )
+        host = effective_env.get("GH_HOST", "github.com")
         family = _api_family(argv)
-        cooldown_key = self.cache.key("provider-v3", effective_env.get("GH_HOST", "github.com"), identity, family)
+        quota_cred = f"{host}:{identity}"
+        quota = self.cache.quota_status(quota_cred, family, min_remaining=self.min_remaining)
+        if not quota["allowed"]:
+            retry_after = max(0.0, float(quota.get("retry_after") or 0.0))
+            return CachedCommandResult(
+                argv,
+                75,
+                "",
+                f"provider {self.cache.namespace!r} is cooling down for {retry_after:.1f}s",
+            )
+        cooldown_key = self.cache.key("provider-v3", host, identity, family)
+
         def load() -> bytes:
             result = self._execute(argv, timeout=timeout, env=env)
             if result.returncode and is_rate_limit_error(RuntimeError(result.stderr)):
-                self.cache.cooldown(cooldown_key, ttl=self._cooldown_until_reset(family, env))
+                self.cache.cooldown(
+                    cooldown_key,
+                    ttl=self._cooldown_until_reset(family, env, quota_cred=quota_cred),
+                )
             return json.dumps(
                 {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr},
                 separators=(",", ":"),
@@ -105,23 +139,68 @@ class CachedReadCommand:
             cache_hit=hit,
         )
 
-    def _cooldown_until_reset(self, family: str, env: dict[str, str] | None) -> float:
+    def _cooldown_until_reset(
+        self,
+        family: str,
+        env: dict[str, str] | None,
+        *,
+        quota_cred: str | None = None,
+    ) -> float:
         """Cool down until the exhausted resource resets (bounded, jittered); 60 s without evidence.
 
         ``gh api rate_limit`` does not count against the primary rate limit. A
         secondary limit leaves the resource with quota, so the default applies.
         """
+        now = float(self.cache._clock())
+        resources: dict | None = None
         try:
             observed = self._execute(("gh", "api", "rate_limit"), timeout=10, env=env)
-            resource = json.loads(observed.stdout)["resources"][family] if observed.returncode == 0 else None
+            payload = json.loads(observed.stdout) if observed.returncode == 0 else None
+            raw_resources = payload.get("resources") if isinstance(payload, dict) else None
+            if isinstance(raw_resources, dict):
+                resources = raw_resources
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-            resource = None
+            resources = None
+        if quota_cred:
+            if isinstance(resources, dict):
+                for res_name in ("core", "graphql", "search"):
+                    entry = resources.get(res_name)
+                    if not isinstance(entry, dict):
+                        continue
+                    rem = entry.get("remaining")
+                    lim = entry.get("limit", 5000)
+                    reset_raw = entry.get("reset")
+                    if (
+                        isinstance(rem, bool) or not isinstance(rem, int) or rem < 0
+                        or isinstance(lim, bool) or not isinstance(lim, int) or lim < 0
+                        or isinstance(reset_raw, bool) or not isinstance(reset_raw, (int, float))
+                    ):
+                        continue
+                    sec_until = (now + self.cooldown_seconds) if (res_name == family and rem > 0) else 0.0
+                    self.cache.record_quota(
+                        quota_cred,
+                        res_name,
+                        remaining=rem,
+                        limit_value=lim,
+                        reset_at=float(reset_raw),
+                        secondary_until=sec_until,
+                    )
+            else:
+                self.cache.record_quota(
+                    quota_cred,
+                    family,
+                    remaining=0,
+                    limit_value=0,
+                    reset_at=now + self.cooldown_seconds,
+                    secondary_until=now + self.cooldown_seconds,
+                )
+        resource = resources.get(family) if isinstance(resources, dict) else None
         if not isinstance(resource, dict) or resource.get("remaining") != 0:
             return self.cooldown_seconds
         reset = resource.get("reset")
         if isinstance(reset, bool) or not isinstance(reset, (int, float)):
             return self.cooldown_seconds
-        wait = float(reset) - time.time() + random.uniform(1.0, 15.0)
+        wait = float(reset) - now + random.uniform(1.0, 15.0)
         return min(MAX_COOLDOWN_SECONDS, max(self.cooldown_seconds, wait))
 
     @staticmethod
