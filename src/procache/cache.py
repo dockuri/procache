@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -55,12 +56,13 @@ def is_rate_limit_error(error: Exception) -> bool:
     message = re.sub(r"(['\"`])(?:\.{0,2}/|[\w.-]+/|https?://)[^\r\n]*?\1", " ", message)
     message = re.sub(r"(?<!\w)(?:https?://|(?:[\w.-]+/)+)\S+", " ", message)
     diagnostics = (
-        r"\brate[ -]limits?\s+(?:exceeded|exhausted|reached)\b",
+        r"\brate[ _-]limits?\s+(?:exceeded|exhausted|reached)\b",
         r"\b(?:exceeded|hit|reached|triggered)\s+(?:(?:an?|the|your|api|secondary)\s+){0,4}rate[ -]limits?\b",
         r"\bsecondary[ -](?:rate[ -])?limit\b",
         r"\babuse detection mechanism\b",
         r"\brate-limited\b|\btoo many requests\b",
         r"^\s*(?:error[: ]+)?(?:api )?rate[ -]limit[.!]?\s*$",
+        r"(?:^|[:;\s(\[{,\"'])(?:(?:api|github)[ _-])?rate_limit(?:_exceeded)?(?:$|[:;,\s)\]}!\"'])",
     )
     return any(re.search(pattern, message) for pattern in diagnostics)
 
@@ -144,6 +146,18 @@ class SQLiteResponseCache:
                     until_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (namespace, cooldown_key)
+                )
+            """,
+            """
+                CREATE TABLE IF NOT EXISTS quota_states (
+                    credential_key TEXT NOT NULL,
+                    resource TEXT NOT NULL,
+                    remaining INTEGER NOT NULL,
+                    limit_value INTEGER NOT NULL,
+                    reset_at REAL NOT NULL,
+                    secondary_until REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (credential_key, resource)
                 )
             """,
         ):
@@ -469,6 +483,129 @@ class SQLiteResponseCache:
         remaining = self.cooldown_remaining(key)
         if remaining > 0:
             raise ProviderCooldownError(self.namespace, remaining)
+
+    def record_quota(
+        self,
+        credential_key: str,
+        resource: str,
+        *,
+        remaining: int,
+        reset_at: float,
+        limit_value: int = 5000,
+        secondary_until: float = 0.0,
+    ) -> None:
+        """Persist shared quota state across namespaces for one credential and resource."""
+        if not isinstance(credential_key, str) or not credential_key.strip():
+            raise ValueError("credential_key must be a non-empty string")
+        if not isinstance(resource, str) or not resource.strip():
+            raise ValueError("resource must be a non-empty string")
+        if isinstance(remaining, bool) or not isinstance(remaining, int) or remaining < 0:
+            raise ValueError("remaining must be a non-negative integer")
+        if isinstance(limit_value, bool) or not isinstance(limit_value, int) or limit_value < 0:
+            raise ValueError("limit_value must be a non-negative integer")
+        reset_val = float(reset_at)
+        secondary_val = float(secondary_until)
+        if not math.isfinite(reset_val) or reset_val < 0:
+            raise ValueError("reset_at must be a non-negative finite number")
+        if not math.isfinite(secondary_val) or secondary_val < 0:
+            raise ValueError("secondary_until must be a non-negative finite number")
+
+        now = self._clock()
+
+        def write(db: sqlite3.Connection) -> None:
+            effective_secondary = secondary_val
+            if effective_secondary == 0.0:
+                existing = self._fetchone(
+                    db,
+                    "SELECT secondary_until FROM quota_states WHERE credential_key=? AND resource=?",
+                    (credential_key, resource),
+                )
+                if existing is not None:
+                    prev_secondary = float(existing[0])
+                    if prev_secondary > now:
+                        effective_secondary = prev_secondary
+            self._execute(
+                db,
+                "INSERT OR REPLACE INTO quota_states("
+                "credential_key,resource,remaining,limit_value,reset_at,secondary_until,updated_at"
+                ") VALUES(?,?,?,?,?,?,?)",
+                (credential_key, resource, remaining, limit_value, reset_val, effective_secondary, now),
+            )
+
+        self._run_write(write)
+
+    def quota_status(
+        self,
+        credential_key: str,
+        resource: str,
+        *,
+        min_remaining: int = 0,
+        now: float | None = None,
+    ) -> dict[str, object]:
+        """Return whether requests under ``(credential_key, resource)`` are allowed."""
+        if not isinstance(credential_key, str) or not credential_key.strip():
+            raise ValueError("credential_key must be a non-empty string")
+        if not isinstance(resource, str) or not resource.strip():
+            raise ValueError("resource must be a non-empty string")
+        if isinstance(min_remaining, bool) or not isinstance(min_remaining, int) or min_remaining < 0:
+            raise ValueError("min_remaining must be a non-negative integer")
+        moment = self._clock() if now is None else float(now)
+        row = self._run_read(
+            lambda db: self._fetchone(
+                db,
+                "SELECT remaining, limit_value, reset_at, secondary_until "
+                "FROM quota_states WHERE credential_key=? AND resource=?",
+                (credential_key, resource),
+            )
+        )
+        if row is None:
+            return {
+                "allowed": True,
+                "remaining": None,
+                "limit": None,
+                "reset_at": None,
+                "retry_after": 0.0,
+                "reason": "unknown",
+            }
+        remaining = int(row[0])
+        limit_value = int(row[1])
+        reset_at = float(row[2])
+        secondary_until = float(row[3])
+        if secondary_until > moment:
+            return {
+                "allowed": False,
+                "remaining": remaining,
+                "limit": limit_value,
+                "reset_at": reset_at,
+                "retry_after": secondary_until - moment,
+                "reason": "secondary_rate_limit",
+            }
+        if reset_at > moment and remaining <= min_remaining:
+            return {
+                "allowed": False,
+                "remaining": remaining,
+                "limit": limit_value,
+                "reset_at": reset_at,
+                "retry_after": reset_at - moment,
+                "reason": "quota_exhausted" if remaining == 0 else "quota_reserve_low",
+            }
+        if reset_at <= moment and secondary_until <= moment:
+            return {
+                "allowed": True,
+                "remaining": remaining,
+                "limit": limit_value,
+                "reset_at": reset_at,
+                "retry_after": 0.0,
+                "reason": "window_reset",
+            }
+        return {
+            "allowed": True,
+            "remaining": remaining,
+            "limit": limit_value,
+            "reset_at": reset_at,
+            "retry_after": 0.0,
+            "reason": "ok",
+        }
 
     def prune(self, *, now: float | None = None) -> int:
         moment = self._clock() if now is None else now

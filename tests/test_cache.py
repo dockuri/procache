@@ -547,3 +547,77 @@ def test_write_recovers_after_external_connection_releases_immediate_lock(tmp_pa
         cache._release_flight("shared-key", "owner-a")
         cache.close()
     assert not errors
+
+
+@pytest.mark.parametrize("message", [
+    "GitHub discovery incomplete: RATE_LIMIT",
+    '{"errors":[{"type":"RATE_LIMIT"}]}',
+    "github_rate_limit",
+    "rate_limit_exceeded",
+])
+def test_underscore_rate_limit_tokens_are_detected(message):
+    assert is_rate_limit_error(RuntimeError(message))
+
+
+def test_shared_quota_gate_enforces_reserves_and_resets_across_namespaces(tmp_path):
+    now = [1000.0]
+    db_path = tmp_path / "shared-quota.sqlite3"
+    writer = SQLiteResponseCache(db_path, namespace="fleet-pr-sweep", clock=lambda: now[0])
+    observer = SQLiteResponseCache(db_path, namespace="autonom", clock=lambda: now[0])
+    try:
+        initial = observer.quota_status("github.com:default", "graphql", min_remaining=1500)
+        assert initial == {
+            "allowed": True,
+            "remaining": None,
+            "limit": None,
+            "reset_at": None,
+            "retry_after": 0.0,
+            "reason": "unknown",
+        }
+
+        writer.record_quota(
+            "github.com:default",
+            "graphql",
+            remaining=800,
+            reset_at=1600.0,
+            limit_value=5000,
+        )
+        obs_blocked = observer.quota_status("github.com:default", "graphql", min_remaining=1500)
+        assert obs_blocked["allowed"] is False
+        assert obs_blocked["reason"] == "quota_reserve_low"
+        assert obs_blocked["retry_after"] == pytest.approx(600.0)
+
+        delivery_ok = observer.quota_status("github.com:default", "graphql", min_remaining=400)
+        assert delivery_ok["allowed"] is True
+        assert delivery_ok["reason"] == "ok"
+
+        writer.record_quota(
+            "github.com:default",
+            "graphql",
+            remaining=2000,
+            reset_at=1600.0,
+            secondary_until=1120.0,
+        )
+        sec_blocked = observer.quota_status("github.com:default", "graphql", min_remaining=400)
+        assert sec_blocked["allowed"] is False
+        assert sec_blocked["reason"] == "secondary_rate_limit"
+        assert sec_blocked["retry_after"] == pytest.approx(120.0)
+
+        # Updating core remaining must not clear an active future secondary_until.
+        writer.record_quota("github.com:default", "graphql", remaining=2000, reset_at=1600.0)
+        assert observer.quota_status("github.com:default", "graphql", min_remaining=400)["allowed"] is False
+
+        now[0] = 1130.0
+        writer.record_quota("github.com:default", "graphql", remaining=0, reset_at=1600.0)
+        exhausted = observer.quota_status("github.com:default", "graphql", min_remaining=0)
+        assert exhausted["allowed"] is False
+        assert exhausted["reason"] == "quota_exhausted"
+
+        now[0] = 1600.0
+        reset_ok = observer.quota_status("github.com:default", "graphql", min_remaining=1500)
+        assert reset_ok["allowed"] is True
+        assert reset_ok["reason"] == "window_reset"
+        assert reset_ok["retry_after"] == 0.0
+    finally:
+        writer.close()
+        observer.close()
