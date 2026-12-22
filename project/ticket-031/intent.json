@@ -1,0 +1,80 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-031",
+  "summary": "Publish the package as procache",
+  "workstream": "governance",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-031/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    ".github/workflows/publish-pypi.yml",
+    "README.md",
+    "goal.yaml",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "targetBranch": "main",
+    "acceptedBaseSha": "3103a5a64c6d2743a941119af8f2ff8a9761f113",
+    "outcome": "The package is built and published under the short name procache.",
+    "complexity": "S",
+    "estimatedMinutes": 20,
+    "budgets": {
+      "maxImplementationFiles": 4,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "runtimeDependencies": [],
+    "nonGoals": [
+      "Changing the import name.",
+      "Removing subactor-procache 0.1.0 from PyPI, which existing projects still install."
+    ],
+    "architecture": {
+      "status": "accepted",
+      "decision": "Rename the distribution and keep the module name. No forwarding package under the old name, because upgrading it would delete the shared module files.",
+      "components": [
+        {
+          "name": "distribution",
+          "paths": [
+            "pyproject.toml",
+            "goal.yaml",
+            "README.md",
+            ".github/workflows/publish-pypi.yml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "rollback": "Revert before the first upload under the new name.",
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      }
+    },
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "python -m pytest -q",
+          "python -m build",
+          "./project/governance-check.sh --base origin/main"
+        ],
+        "evidence": "Tests pass and the wheel installs as procache 0.2.0 in a clean environment."
+      }
+    ]
+  }
+}

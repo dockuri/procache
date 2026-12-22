@@ -1,4 +1,4 @@
-# goal.yaml - Goal configuration file for subactor-procache
+# goal.yaml - Goal configuration file for procache
 version: '1.0'
 governance:
   delivery:
@@ -11,7 +11,7 @@ governance:
     base_branch: main
     require_clean_governance: true
 project:
-  name: subactor-procache
+  name: procache
   type:
   - python
   description: Content-addressed and AST-aware cache for Subactor/Dockuri workflows
@@ -33,7 +33,7 @@ strategies:
   python:
     test: python -m pytest -q
     build: python -m build
-    publish: python -m twine upload --skip-existing --non-interactive dist/subactor_procache-{version}*
+    publish: python -m twine upload --skip-existing --non-interactive dist/procache-{version}*
     publish_enabled: true
 registries:
   pypi:
