@@ -1,6 +1,6 @@
-# subactor-procache
+# procache
 
-`subactor-procache` is a small provider-neutral cache for read-side API work.
+`procache` is a small provider-neutral cache for read-side API work.
 It uses SQLite in WAL mode, coalesces concurrent loads for the same key, and
 keeps mutations outside the cache path. The same database can be shared by
 several agent processes.
@@ -19,6 +19,10 @@ runner = CachedReadCommand(
 )
 result = runner.run(["gh", "pr", "view", "136", "--json", "state"])
 ```
+
+Install it with `pip install procache`. Versions up to 0.1.0 were published as
+`subactor-procache`. Both packages contain the same `procache` module, so remove
+the old one first: `pip uninstall subactor-procache && pip install procache`.
 
 Mutating commands must continue to use the existing command runner directly.
 
