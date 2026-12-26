@@ -4,11 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "procache"
-version = "0.2.0"
+version = "0.2.1"
 description = "Process-safe TTL caching and request coalescing for provider read APIs."
 readme = "README.md"
 requires-python = ">=3.10"
+authors = [{name = "Tom Sapletta", email = "tom@sapletta.com"}]
 license = {text = "Apache-2.0"}
+
+[project.urls]
+Homepage = "https://github.com/dockuri/procache"
+Repository = "https://github.com/dockuri/procache"
+Issues = "https://github.com/dockuri/procache/issues"
 
 [project.optional-dependencies]
 urtlog = ["uritime-urtlog>=0.3.0"]

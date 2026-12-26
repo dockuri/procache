@@ -1,0 +1,74 @@
+{
+  "schema": "new-project.intent/v3",
+  "ticket": "ticket-035",
+  "summary": "Add PyPI ownership metadata and bump procache to 0.2.1",
+  "workstream": "integration",
+  "classification": {
+    "kind": "SERVICE",
+    "priority": "P1",
+    "origin": "requested"
+  },
+  "allowedPaths": [
+    "project/ticket-035/**",
+    "TODO.md",
+    "project/TICKETS.md",
+    "VERSION",
+    "pyproject.toml"
+  ],
+  "forbiddenPaths": [
+    "project/ticket-*/user-*.md"
+  ],
+  "stacks": [],
+  "dependsOn": [],
+  "conflictsWith": [],
+  "integrationTicket": null,
+  "delivery": {
+    "acceptedBaseSha": "0a5e6e63a0b6c21b211dfa96eaaaa277bb87480a",
+    "targetBranch": "main",
+    "outcome": "procache 0.2.1 publishes explicit PyPI author and repository URLs metadata with zero runtime behavior changes.",
+    "nonGoals": [
+      "Do not modify cache logic or overwrite PyPI 0.2.0."
+    ],
+    "complexity": "S",
+    "estimatedMinutes": 5,
+    "budgets": {
+      "maxImplementationFiles": 2,
+      "maxAffectedComponents": 1,
+      "maxPublicInterfaceChanges": 0,
+      "maxRuntimeDependencies": 0
+    },
+    "architecture": {
+      "status": "accepted",
+      "decision": "Add [project].authors and [project.urls] to pyproject.toml and bump VERSION + pyproject.toml to 0.2.1.",
+      "components": [
+        {
+          "name": "package-metadata",
+          "paths": [
+            "VERSION",
+            "pyproject.toml"
+          ]
+        }
+      ],
+      "responsibilityChanges": false,
+      "interfaceChanges": [],
+      "dataChanges": [],
+      "ui": {
+        "impact": "none",
+        "states": [],
+        "evidence": []
+      },
+      "rollback": "Revert the commit; yank PyPI 0.2.1 only if broken."
+    },
+    "runtimeDependencies": [],
+    "validation": [
+      {
+        "criterion": "AC-01",
+        "commands": [
+          "./project/governance-check.sh",
+          "python3 -m pytest -q"
+        ],
+        "evidence": "project/ticket-035/README.md"
+      }
+    ]
+  }
+}
