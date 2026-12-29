@@ -621,3 +621,78 @@ def test_shared_quota_gate_enforces_reserves_and_resets_across_namespaces(tmp_pa
     finally:
         writer.close()
         observer.close()
+
+
+def test_dead_worker_thread_connections_are_reaped(tmp_path, monkeypatch):
+    import sqlite3
+
+    original = sqlite3.connect
+    opened = []
+
+    def connect(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    cache = SQLiteResponseCache(tmp_path / "reap-dead.sqlite3")
+    cache.put("k", b"v", ttl=60)
+    cache.close()
+    opened.clear()
+
+    for _ in range(12):
+        worker = threading.Thread(target=lambda: cache.get("k"))
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+
+    # Trigger reaping from a fresh thread without workers calling cache.close().
+    reaper = threading.Thread(target=lambda: assert_value(cache.get("k")))
+    reaper.start()
+    reaper.join(timeout=10)
+    assert not reaper.is_alive()
+
+    assert len(opened) >= 1
+    for connection in opened[:-1]:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+    cache.close()
+    assert len(cache._thread_conns) == 0
+
+
+def assert_value(entry):
+    assert entry is not None and entry.value == b"v"
+
+
+def test_close_all_closes_tracked_connections(tmp_path):
+    import sqlite3
+
+    cache = SQLiteResponseCache(tmp_path / "close-all.sqlite3")
+    cache.put("k", b"v", ttl=60)
+    parent = cache._connect()
+    ready = threading.Event()
+    release = threading.Event()
+    observed = []
+
+    def worker():
+        observed.append(cache._connect())
+        ready.set()
+        release.wait(timeout=10)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    assert ready.wait(timeout=10)
+
+    cache.close_all()
+    release.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        parent.execute("SELECT 1")
+    assert len(observed) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        observed[0].execute("SELECT 1")
+    assert len(cache._thread_conns) == 0
+    assert cache.get("k").value == b"v"
+    cache.close_all()

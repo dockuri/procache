@@ -15,7 +15,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, TypeVar
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, ref
 
 T = TypeVar("T")
 
@@ -109,6 +109,9 @@ class SQLiteResponseCache:
         self._clock = time.time if clock is None else clock
         self._writes = 0
         self._local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._thread_conns: dict[int, tuple[ref[threading.Thread], int, sqlite3.Connection]] = {}
+        self._last_reap = 0.0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._resolved_path = str(self.path.resolve())
         self._cached_write_lock: threading.Lock | None = None
@@ -192,20 +195,68 @@ class SQLiteResponseCache:
                 time.sleep(step * (0.5 + 0.5 * random.random()))
                 delay = min(delay * 1.5, cap)
 
+    def _reap_dead_connections(self, *, force: bool = False) -> int:
+        pid = os.getpid()
+        now = time.monotonic()
+        if not force and (len(self._thread_conns) <= 1 or now - self._last_reap < 5.0):
+            return 0
+        to_close: list[sqlite3.Connection] = []
+        with self._conn_lock:
+            if not force and (len(self._thread_conns) <= 1 or now - self._last_reap < 5.0):
+                return 0
+            self._last_reap = now
+            for tid, (thread_ref, conn_pid, conn) in list(self._thread_conns.items()):
+                if conn_pid != pid:
+                    self._thread_conns.pop(tid, None)
+                    continue
+                thread = thread_ref()
+                if thread is None or not thread.is_alive():
+                    self._thread_conns.pop(tid, None)
+                    to_close.append(conn)
+        closed = 0
+        for conn in to_close:
+            try:
+                conn.close()
+                closed += 1
+            except sqlite3.Error:
+                pass
+        return closed
+
     def _connect(self) -> sqlite3.Connection:
         pid = os.getpid()
         db = getattr(self._local, "connection", None)
-        if db is None or getattr(self._local, "pid", None) != pid:
-            timeout = self.SQLITE_TIMEOUT
-            db = sqlite3.connect(self.path, timeout=timeout, isolation_level="IMMEDIATE")
+        if db is not None and getattr(self._local, "pid", None) == pid:
+            if len(self._thread_conns) > 1:
+                self._reap_dead_connections(force=False)
+            return db
+        self._reap_dead_connections(force=True)
+        timeout = self.SQLITE_TIMEOUT
+        db = sqlite3.connect(
+            self.path,
+            timeout=timeout,
+            isolation_level="IMMEDIATE",
+            check_same_thread=False,
+        )
+        try:
+            db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            self._enable_wal(db, timeout=timeout)
+        except BaseException:
+            db.close()
+            raise
+        self._local.connection = db
+        self._local.pid = pid
+        tid = threading.get_ident()
+        stale: sqlite3.Connection | None = None
+        with self._conn_lock:
+            prev = self._thread_conns.get(tid)
+            if prev is not None and prev[1] == pid and prev[2] is not db:
+                stale = prev[2]
+            self._thread_conns[tid] = (ref(threading.current_thread()), pid, db)
+        if stale is not None:
             try:
-                db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-                self._enable_wal(db, timeout=timeout)
-            except BaseException:
-                db.close()
-                raise
-            self._local.connection = db
-            self._local.pid = pid
+                stale.close()
+            except sqlite3.Error:
+                pass
         return db
 
     @classmethod
@@ -215,12 +266,35 @@ class SQLiteResponseCache:
         cls._retry_locked(lambda: db.execute("PRAGMA journal_mode=WAL"), timeout=timeout)
 
     def close(self) -> None:
-        """Close this instance's connection in the current thread only."""
+        """Close this instance's connection in the current thread and reap dead threads."""
         db = getattr(self._local, "connection", None)
         self._local.connection = None
         self._local.pid = None
         if db is not None:
+            tid = threading.get_ident()
+            with self._conn_lock:
+                entry = self._thread_conns.get(tid)
+                if entry is not None and entry[2] is db:
+                    self._thread_conns.pop(tid, None)
             db.close()
+        self._reap_dead_connections(force=True)
+
+    def close_all(self) -> None:
+        """Close all tracked SQLite connections belonging to the current process."""
+        pid = os.getpid()
+        self._local.connection = None
+        self._local.pid = None
+        to_close: list[sqlite3.Connection] = []
+        with self._conn_lock:
+            for tid, (_thread_ref, conn_pid, conn) in list(self._thread_conns.items()):
+                self._thread_conns.pop(tid, None)
+                if conn_pid == pid:
+                    to_close.append(conn)
+        for conn in to_close:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
 
     def __enter__(self):
         return self
